@@ -19,7 +19,7 @@
     <button class="btn btn-primary btn-sm join-item">Go</button>
   </form>
 </header>
-<main class="max-w-3xl mx-auto p-4 space-y-4">
+<main id="main" class="max-w-3xl mx-auto p-4 space-y-4">
   <div id="status" class="text-sm text-base-content/60"></div>
   <div id="teams" class="space-y-2"></div>
 </main>
@@ -96,7 +96,7 @@ async function getGames(season, week) {
       const abbr = t => ESPN_TEAM[t.team.abbreviation] || t.team.abbreviation;
       for (const [me, opp] of [[a, b], [b, a]]) {
         games[abbr(me)] = {
-          state: st.state, label, live: st.state === 'in',
+          id: e.id, state: st.state, label, live: st.state === 'in',
           matchup: `${me.homeAway === 'home' ? 'vs' : '@'} ${abbr(opp)}`,
           score: st.state === 'pre' ? '' : `${me.score}-${opp.score}`,
         };
@@ -104,6 +104,40 @@ async function getGames(season, week) {
     }
     return games;
   } catch { return {}; } // game info is extra; never break the page over it
+}
+
+// ESPN play-by-play for one game. Final games never change, so they're fetched once.
+const playCache = {};
+async function getPlays(game) {
+  if (playCache[game.id]) return playCache[game.id];
+  const d = await fetch(`https://site.api.espn.com/apis/site/v2/sports/football/nfl/summary?event=${game.id}`).then(r => r.json());
+  const plays = [...new Map([...(d.drives?.previous || []), d.drives?.current].filter(Boolean)
+    .flatMap(dr => dr.plays || []).map(p => [p.id, p])).values()];
+  if (game.state === 'post') playCache[game.id] = plays;
+  return plays;
+}
+
+// ESPN play text abbreviates names ("D.Sampson"); scoring summaries use full names ("Andre Szmyt Kick").
+// ponytail: name matching, scoped to the player's own game; two same-initial same-surname teammates would collide
+const reEsc = x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function nameRegex(name) {
+  const [first, ...rest] = name.replace(/\s+(Jr\.?|Sr\.?|II|III|IV|V)$/, '').split(' ');
+  return new RegExp(`\\b(${reEsc(first[0])}[A-Za-z]*\\.\\s?|${reEsc(first)} )${reEsc(rest.join(' '))}\\b`);
+}
+// plays that move fantasy points: yardage, scores, turnovers, kicks (not incompletions, penalties, punts...)
+const isPointPlay = p => !/penalty|no play/i.test(p.text || '') && !/Kickoff|Punt/i.test(p.type?.text || '') &&
+  (p.scoringPlay || p.statYardage || /Interception|Fumble|Field Goal|Extra Point|Sack|Two-Point/i.test(p.type?.text || ''));
+
+async function getFeed(pair) {
+  const owners = pair.flatMap(t => t.players.filter(pl => pl.game && pl.game.state !== 'pre' && !pl.pos.includes('DEF'))
+    .map(pl => ({ ...pl, owner: t.owner, re: nameRegex(pl.name) })));
+  const gameIds = [...new Set(owners.map(o => o.game.id))];
+  const byGame = await Promise.all(gameIds.map(id => getPlays(owners.find(o => o.game.id === id).game).catch(() => [])));
+  return gameIds.flatMap((id, i) => byGame[i].filter(isPointPlay).map(p => ({
+    ...p, who: owners.filter(o => o.game.id === id && o.re.test(p.text)),
+  }))).filter(p => p.who.length)
+    .sort((a, b) => (b.wallclock || b.modified || '').localeCompare(a.wallclock || a.modified || ''))
+    .slice(0, 40);
 }
 
 function fantasyPoints(stats, scoring) {
@@ -114,7 +148,7 @@ function fantasyPoints(stats, scoring) {
 
 // Leagues with a tank tracker: league id -> the two Sleeper display names to compare
 const TANK = { '1311991386274275328': ['maxschiewe', 'jackschiewe'] };
-let timer, leagueId, view, teams = [], haveGames = false;
+let timer, leagueId, view, teams = [], haveGames = false, feed = null;
 const openTeams = new Set();
 
 const fmt = n => n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -150,12 +184,29 @@ const teamCard = (t, i) => `
       </details>`;
 
 // Lower season max PF leads the tank
+const tankPair = names => names.map(n => teams.find(t => t.owner.toLowerCase() === n));
+
+function feedView(pair) {
+  if (!feed) return '<div class="text-sm text-base-content/60"><span class="loading loading-spinner loading-xs"></span> Loading plays…</div>';
+  if (!feed.length) return '<div class="text-sm text-base-content/60">No scoring plays yet.</div>';
+  const color = owner => owner === pair[0].owner ? 'badge-primary' : 'badge-secondary';
+  return `<ul class="space-y-3">${feed.map(p => `
+    <li class="text-sm border-b border-base-200 pb-2">
+      <div class="flex flex-wrap items-center gap-1 mb-1">
+        ${p.who.map(w => `<span class="badge badge-sm ${color(w.owner)}">${esc(w.name)}</span>`).join('')}
+        ${p.scoringPlay ? `<span class="badge badge-sm badge-success">${esc(p.type?.abbreviation || 'Score')}</span>` : ''}
+        <span class="text-xs text-base-content/50 ml-auto whitespace-nowrap">${esc(p.who[0].team)} · Q${p.period?.number ?? '?'} ${esc(p.clock?.displayValue || '')}</span>
+      </div>
+      <div class="text-base-content/80">${esc(p.text)}</div>
+    </li>`).join('')}</ul>`;
+}
+
 function tankView(names) {
-  const pair = names.map(n => teams.find(t => t.owner.toLowerCase() === n));
+  const pair = tankPair(names);
   if (pair.some(t => !t)) return `<div role="alert" class="alert alert-warning alert-soft">Couldn't find ${names.filter((n, i) => !pair[i]).join(' and ')} in this league.</div>`;
   const [leader, trailer] = [...pair].sort((a, b) => seasonMpf(a) - seasonMpf(b));
   const stat = (label, value, desc = '') => `<div class="stat px-0 py-2"><div class="stat-title">${label}</div><div class="stat-value text-2xl tabular-nums">${value}</div>${desc ? `<div class="stat-desc">${desc}</div>` : ''}</div>`;
-  return `
+  return `<div class="grid lg:grid-cols-[1fr_20rem] gap-4 items-start"><div class="space-y-4 min-w-0">
     <div class="card bg-base-100 border border-base-300 shadow-sm"><div class="card-body items-center text-center">
       <div class="text-sm text-base-content/60">Leading the tank (lower season max PF)</div>
       <div class="text-2xl font-bold">${esc(leader.teamName)}</div>
@@ -177,14 +228,24 @@ function tankView(names) {
         </div>
         ${lineupTable(t)}
       </div>`).join('')}
-    </div>`;
+    </div></div>
+    <aside class="card bg-base-100 border border-base-300 shadow-sm lg:sticky lg:top-4 lg:max-h-[calc(100vh-2rem)] overflow-y-auto">
+      <div class="card-body p-4">
+        <div class="card-title text-base">Recent scoring plays</div>
+        <div class="flex gap-2 text-xs">${pair.map((t, i) => `<span class="badge badge-xs ${i ? 'badge-secondary' : 'badge-primary'}"></span>${esc(t.teamName)}`).join(' ')}</div>
+        ${feedView(pair)}
+      </div>
+    </aside></div>`;
 }
 
 function render() {
   const tank = TANK[leagueId];
   $('tabs').classList.toggle('hidden', !tank);
   for (const b of $('tabs').children) b.classList.toggle('tab-active', b.dataset.view === view);
-  $('teams').innerHTML = tank && view === 'tank' ? tankView(tank) : teams.map(teamCard).join('');
+  const showTank = tank && view === 'tank';
+  $('main').classList.toggle('max-w-6xl', !!showTank);
+  $('main').classList.toggle('max-w-3xl', !showTank);
+  $('teams').innerHTML = showTank ? tankView(tank) : teams.map(teamCard).join('');
 }
 
 $('tabs').addEventListener('click', e => {
@@ -235,7 +296,7 @@ async function load() {
       const u = userById[r.owner_id] || {};
       return {
         id: r.roster_id, owner: u.display_name || 'Unowned', teamName: u.metadata?.team_name || u.display_name || `Team ${r.roster_id}`,
-        lineup, total: lineup.reduce((s, l) => s + (l.player?.pts || 0), 0),
+        lineup, players, total: lineup.reduce((s, l) => s + (l.player?.pts || 0), 0),
         actual: lineup.reduce((s, l) => s + (l.player?.actual || 0), 0),
         // ponytail: assumes Sleeper's ppts covers only completed weeks; it could double-count this week
         // in the gap after Sleeper processes the week but before state.week advances
@@ -245,6 +306,8 @@ async function load() {
       };
     }).sort((a, b) => b.total - a.total);
     render();
+    const pair = TANK[leagueId] && tankPair(TANK[leagueId]);
+    if (pair?.every(Boolean)) { feed = await getFeed(pair).catch(() => feed || []); render(); }
 
     $('status').textContent = `${league.name} · ${league.season} week ${week} · updated ${new Date().toLocaleTimeString()} · refreshes every 30s · ranked by projected points (actual shown for reference)`;
   } catch (e) {
@@ -264,6 +327,7 @@ function start(id) {
   localStorage.setItem('leagueId', leagueId);
   openTeams.clear();
   teams = [];
+  feed = null;
   view = TANK[leagueId] ? 'tank' : 'league';
   render();
   $('status').innerHTML = '<span class="loading loading-spinner loading-sm"></span> Loading…';
