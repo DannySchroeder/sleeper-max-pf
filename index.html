@@ -142,6 +142,7 @@ function start(id) {
   leagueId = id.trim();
   $('league').value = leagueId;
   history.replaceState(null, '', `?league=${encodeURIComponent(leagueId)}`);
+  localStorage.setItem('leagueId', leagueId);
   openTeams.clear();
   $('teams').innerHTML = '';
   $('status').innerHTML = '<span class="loading loading-spinner loading-sm"></span> Loading…';
@@ -151,7 +152,7 @@ function start(id) {
 }
 
 $('f').addEventListener('submit', e => { e.preventDefault(); start($('league').value); });
-const initial = new URLSearchParams(location.search).get('league');
+const initial = new URLSearchParams(location.search).get('league') || localStorage.getItem('leagueId');
 if (initial) start(initial);
 </script>
 </body>
