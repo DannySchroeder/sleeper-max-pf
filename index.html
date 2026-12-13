@@ -155,6 +155,9 @@ async function load() {
         id: r.roster_id, owner: u.display_name || 'Unowned', teamName: u.metadata?.team_name || u.display_name || `Team ${r.roster_id}`,
         lineup, total: lineup.reduce((s, l) => s + (l.player?.pts || 0), 0),
         actual: lineup.reduce((s, l) => s + (l.player?.actual || 0), 0),
+        // ponytail: assumes Sleeper's ppts covers only completed weeks; it could double-count this week
+        // in the gap after Sleeper processes the week but before state.week advances
+        priorMpf: (r.settings?.ppts || 0) + (r.settings?.ppts_decimal || 0) / 100,
       };
     }).sort((a, b) => b.total - a.total);
 
@@ -165,7 +168,8 @@ async function load() {
           <span class="flex-1 min-w-0"><span class="font-semibold block truncate">${esc(t.teamName)}</span><span class="text-xs text-base-content/60">${esc(t.owner)}</span></span>
           <span class="text-right tabular-nums">
             <span class="text-xl font-bold block">${t.total.toFixed(2)} <span class="text-xs font-normal text-base-content/60">proj</span></span>
-            <span class="text-xs text-base-content/50">actual ${t.actual.toFixed(2)}</span>
+            <span class="text-xs text-base-content/50 block">actual ${t.actual.toFixed(2)}</span>
+            <span class="text-xs text-base-content/50 block" title="Sleeper's season max PF through last week + this week's max projected">season max PF ${(t.priorMpf + t.total).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
           </span>
         </summary>
         <div class="collapse-content px-0">
