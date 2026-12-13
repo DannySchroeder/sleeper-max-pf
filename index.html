@@ -68,7 +68,41 @@ function optimalLineup(slots, players) {
   return lineup;
 }
 
-function projectedPoints(stats, scoring) {
+// Stat lines: [sleeper stat key, label]
+const STAT_LABELS = [
+  ['pass_yd', 'pass yd'], ['pass_td', 'pass TD'], ['pass_int', 'INT'], ['rush_att', 'car'], ['rush_yd', 'rush yd'], ['rush_td', 'rush TD'],
+  ['rec', 'rec'], ['rec_yd', 'rec yd'], ['rec_td', 'rec TD'], ['fum_lost', 'fum lost'], ['fgm', 'FG'], ['xpm', 'XP'],
+  ['idp_tkl', 'tkl'], ['idp_sack', 'sack'], ['idp_int', 'INT'], ['idp_ff', 'FF'], ['idp_pass_def', 'PD'],
+  ['pts_allow', 'pts allowed'], ['sack', 'sacks'], ['int', 'INT'], ['fum_rec', 'FR'], ['def_td', 'TD'],
+];
+const statLine = st => STAT_LABELS.filter(([k]) => st[k]).map(([k, label]) => `${+st[k].toFixed(1)} ${label}`).join(' · ');
+const ESPN_TEAM = { WSH: 'WAS' }; // ESPN abbreviations that differ from Sleeper's
+
+// ESPN's public scoreboard has live clocks; Sleeper's public API doesn't. team -> game info
+async function getGames(season, week) {
+  try {
+    const r = await fetch(`https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?dates=${season}&seasontype=2&week=${week}`);
+    const games = {};
+    for (const e of (await r.json()).events) {
+      const c = e.competitions[0], st = c.status.type;
+      const label = st.state === 'pre'
+        ? new Date(e.date).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })
+        : st.shortDetail;
+      const [a, b] = c.competitors;
+      const abbr = t => ESPN_TEAM[t.team.abbreviation] || t.team.abbreviation;
+      for (const [me, opp] of [[a, b], [b, a]]) {
+        games[abbr(me)] = {
+          state: st.state, label, live: st.state === 'in',
+          matchup: `${me.homeAway === 'home' ? 'vs' : '@'} ${abbr(opp)}`,
+          score: st.state === 'pre' ? '' : `${me.score}-${opp.score}`,
+        };
+      }
+    }
+    return games;
+  } catch { return {}; } // game info is extra; never break the page over it
+}
+
+function fantasyPoints(stats, scoring) {
   let pts = 0;
   for (const k in scoring) if (stats[k]) pts += stats[k] * scoring[k];
   return Math.round(pts * 100) / 100;
@@ -85,8 +119,14 @@ async function load() {
     if (!league) throw new Error('League not found');
     const week = state.week || 1;
     const qs = POSITIONS.map(p => `position[]=${p}`).join('&');
-    const projs = await get(`/projections/nfl/${league.season}/${week}?season_type=regular&${qs}`);
+    const [projs, stats, games] = await Promise.all([
+      get(`/projections/nfl/${league.season}/${week}?season_type=regular&${qs}`),
+      get(`/stats/nfl/${league.season}/${week}?season_type=regular&${qs}`),
+      getGames(league.season, week),
+    ]);
     const proj = Object.fromEntries(projs.map(x => [x.player_id, x]));
+    const stat = Object.fromEntries(stats.map(x => [x.player_id, x]));
+    const haveGames = Object.keys(games).length > 0;
     const slots = league.roster_positions.filter(s => !NON_STARTING.includes(s));
     const userById = Object.fromEntries(users.map(u => [u.user_id, u]));
 
@@ -94,11 +134,18 @@ async function load() {
       const reserve = new Set(r.reserve || []);
       // all rostered players (bench + taxi included), IR excluded
       const players = (r.players || []).filter(id => !reserve.has(id)).map(id => {
-        const x = proj[id], pl = x?.player || {};
+        const x = proj[id], s = stat[id], pl = x?.player || s?.player || {};
+        const game = games[pl.team];
+        // if ESPN is unreachable, fall back to "has Sleeper stats" as the started signal
+        const started = haveGames ? game && game.state !== 'pre' : !!s;
+        const actual = started ? (s ? fantasyPoints(s.stats, league.scoring_settings) : 0) : null;
+        const final = game?.state === 'post'; // finished: actual score replaces the projection
         return {
           name: pl.first_name ? `${pl.first_name} ${pl.last_name}` : id,
-          team: pl.team || '', pos: pl.fantasy_positions || [pl.position],
-          pts: x ? projectedPoints(x.stats, league.scoring_settings) : 0,
+          team: pl.team || '', pos: pl.fantasy_positions || [pl.position], game,
+          pts: final ? actual : x ? fantasyPoints(x.stats, league.scoring_settings) : 0,
+          actual, final, // actual null = game not started yet (shown as "—")
+          line: started && s ? statLine(s.stats) : '',
           taxi: (r.taxi || []).includes(id), bench: !(r.starters || []).includes(id),
         };
       });
@@ -107,6 +154,7 @@ async function load() {
       return {
         id: r.roster_id, owner: u.display_name || 'Unowned', teamName: u.metadata?.team_name || u.display_name || `Team ${r.roster_id}`,
         lineup, total: lineup.reduce((s, l) => s + (l.player?.pts || 0), 0),
+        actual: lineup.reduce((s, l) => s + (l.player?.actual || 0), 0),
       };
     }).sort((a, b) => b.total - a.total);
 
@@ -115,19 +163,29 @@ async function load() {
         <summary class="collapse-title flex items-center gap-4">
           <span class="badge ${i === 0 ? 'badge-primary' : 'badge-ghost'} w-8">${i + 1}</span>
           <span class="flex-1 min-w-0"><span class="font-semibold block truncate">${esc(t.teamName)}</span><span class="text-xs text-base-content/60">${esc(t.owner)}</span></span>
-          <span class="text-xl font-bold tabular-nums">${t.total.toFixed(2)}</span>
+          <span class="text-right tabular-nums">
+            <span class="text-xl font-bold block">${t.total.toFixed(2)} <span class="text-xs font-normal text-base-content/60">proj</span></span>
+            <span class="text-xs text-base-content/50">actual ${t.actual.toFixed(2)}</span>
+          </span>
         </summary>
         <div class="collapse-content px-0">
-          <table class="table table-sm">${t.lineup.map(l => `<tr>
+          <table class="table table-sm"><thead><tr><th>Slot</th><th>Player</th><th class="text-right">Proj<br><span class="font-normal">actual</span></th></tr></thead>${t.lineup.map(l => `<tr>
             <td class="w-24"><span class="badge badge-outline badge-sm">${esc(l.slot.replace('_', ' '))}</span></td>
             <td>${l.player
               ? `<span class="font-medium">${esc(l.player.name)}</span> <span class="text-xs text-base-content/60">${esc(l.player.pos[0])} · ${esc(l.player.team)}</span>
-                 ${l.player.taxi ? '<span class="badge badge-warning badge-xs">taxi</span>' : l.player.bench ? '<span class="badge badge-info badge-xs">bench</span>' : ''}`
+                 ${l.player.taxi ? '<span class="badge badge-warning badge-xs">taxi</span>' : l.player.bench ? '<span class="badge badge-info badge-xs">bench</span>' : ''}
+                 <div class="text-xs text-base-content/60">${l.player.game
+                   ? `${esc(l.player.game.matchup)} · ${l.player.game.live ? '<span class="text-error font-semibold">● ' : '<span>'}${esc(l.player.game.label)}</span>${l.player.game.score ? ` · ${esc(l.player.game.score)}` : ''}`
+                   : haveGames ? 'BYE' : ''}</div>
+                 ${l.player.line ? `<div class="text-xs text-base-content/50">${esc(l.player.line)}</div>` : ''}`
               : '<span class="italic text-base-content/40">empty</span>'}</td>
-            <td class="text-right tabular-nums">${(l.player?.pts || 0).toFixed(2)}</td></tr>`).join('')}</table>
+            <td class="text-right tabular-nums align-top">
+              <span class="font-bold block">${(l.player?.pts || 0).toFixed(2)}${l.player?.final ? ' <span class="badge badge-success badge-xs">final</span>' : ''}</span>
+              <span class="text-xs text-base-content/50">${l.player?.actual == null ? '—' : l.player.actual.toFixed(2)}</span>
+            </td></tr>`).join('')}</table>
         </div>
       </details>`).join('');
-    $('status').textContent = `${league.name} · ${league.season} week ${week} · updated ${new Date().toLocaleTimeString()} · refreshes every 30s`;
+    $('status').textContent = `${league.name} · ${league.season} week ${week} · updated ${new Date().toLocaleTimeString()} · refreshes every 30s · ranked by projected points (actual shown for reference)`;
   } catch (e) {
     $('status').innerHTML = `<div role="alert" class="alert alert-error alert-soft">${esc(e.message)}</div>`;
   }
