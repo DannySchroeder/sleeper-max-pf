@@ -273,8 +273,7 @@ function start(id) {
 }
 
 $('f').addEventListener('submit', e => { e.preventDefault(); start($('league').value); });
-const initial = new URLSearchParams(location.search).get('league') || localStorage.getItem('leagueId');
-if (initial) start(initial);
+start(new URLSearchParams(location.search).get('league') || localStorage.getItem('leagueId') || Object.keys(TANK)[0]);
 </script>
 </body>
 </html>
