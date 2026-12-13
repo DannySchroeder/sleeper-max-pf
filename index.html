@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sleeper Max Projected PF</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; color: #1b1f24; background: #f6f7f9; }
+  h1 { font-size: 1.4rem; }
+  form { display: flex; gap: .5rem; }
+  input { flex: 1; padding: .5rem; font-size: 1rem; }
+  button { padding: .5rem 1rem; font-size: 1rem; }
+  #status { color: #666; font-size: .9rem; margin: .75rem 0; }
+  details { background: #fff; border: 1px solid #dde1e6; border-radius: 8px; margin: .5rem 0; }
+  summary { display: flex; gap: .75rem; align-items: center; padding: .75rem 1rem; cursor: pointer; list-style: none; }
+  summary::-webkit-details-marker { display: none; }
+  .rank { color: #888; width: 1.5rem; }
+  .name { flex: 1; } .name small { color: #888; display: block; }
+  .pts { font-weight: 700; font-variant-numeric: tabular-nums; }
+  table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+  td { padding: .35rem 1rem; border-top: 1px solid #eef0f2; }
+  td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+  .slot { color: #666; width: 6rem; }
+  .err { color: #b00020; }
+</style>
+</head>
+<body>
+<h1>Sleeper Max Projected Points For</h1>
+<form id="f"><input id="league" placeholder="Sleeper league ID" required inputmode="numeric"><button>Go</button></form>
+<div id="status"></div>
+<div id="teams"></div>
+
+<script>
+const API = 'https://api.sleeper.app';
+const POSITIONS = ['QB', 'RB', 'WR', 'TE', 'K', 'DEF', 'DL', 'LB', 'DB'];
+const FLEX = {
+  FLEX: ['RB', 'WR', 'TE'], SUPER_FLEX: ['QB', 'RB', 'WR', 'TE'], REC_FLEX: ['WR', 'TE'],
+  WRRB_FLEX: ['RB', 'WR'], IDP_FLEX: ['DL', 'LB', 'DB'],
+};
+const NON_STARTING = ['BN', 'TAXI', 'IR'];
+const $ = id => document.getElementById(id);
+const get = path => fetch(API + path).then(r => { if (!r.ok) throw new Error(`${r.status} on ${path}`); return r.json(); });
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+
+// Min-cost assignment of n rows to m columns (n <= m). Returns col -> row (1-indexed, 0 = unassigned).
+function hungarian(a) {
+  const n = a.length, m = a[0].length, INF = Infinity;
+  const u = Array(n + 1).fill(0), v = Array(m + 1).fill(0), p = Array(m + 1).fill(0), way = Array(m + 1).fill(0);
+  for (let i = 1; i <= n; i++) {
+    p[0] = i; let j0 = 0;
+    const minv = Array(m + 1).fill(INF), used = Array(m + 1).fill(false);
+    do {
+      used[j0] = true; const i0 = p[j0]; let delta = INF, j1 = 0;
+      for (let j = 1; j <= m; j++) if (!used[j]) {
+        const cur = a[i0 - 1][j - 1] - u[i0] - v[j];
+        if (cur < minv[j]) { minv[j] = cur; way[j] = j0; }
+        if (minv[j] < delta) { delta = minv[j]; j1 = j; }
+      }
+      for (let j = 0; j <= m; j++) if (used[j]) { u[p[j]] += delta; v[j] -= delta; } else minv[j] -= delta;
+      j0 = j1;
+    } while (p[j0] !== 0);
+    do { const j1 = way[j0]; p[j0] = p[j1]; j0 = j1; } while (j0);
+  }
+  return p;
+}
+
+// slots: ['QB','RB','FLEX',...]; players: [{name, pos:[...], pts}] -> [{slot, player|null}]
+function optimalLineup(slots, players) {
+  const BIG = 1e9;
+  const cost = slots.map(s => {
+    const ok = FLEX[s] || [s];
+    // one zero-point "empty" column per slot guarantees a feasible assignment
+    return [...players.map(p => p.pos.some(x => ok.includes(x)) ? -p.pts : BIG), ...slots.map(() => 0)];
+  });
+  const p = hungarian(cost);
+  const lineup = slots.map(slot => ({ slot, player: null }));
+  for (let j = 1; j <= players.length; j++) if (p[j]) lineup[p[j] - 1].player = players[j - 1];
+  return lineup;
+}
+
+function projectedPoints(stats, scoring) {
+  let pts = 0;
+  for (const k in scoring) if (stats[k]) pts += stats[k] * scoring[k];
+  return Math.round(pts * 100) / 100;
+}
+
+let timer, leagueId;
+const openTeams = new Set();
+
+async function load() {
+  try {
+    const [state, league, rosters, users] = await Promise.all([
+      get('/v1/state/nfl'), get(`/v1/league/${leagueId}`), get(`/v1/league/${leagueId}/rosters`), get(`/v1/league/${leagueId}/users`),
+    ]);
+    if (!league) throw new Error('League not found');
+    const week = state.week || 1;
+    const qs = POSITIONS.map(p => `position[]=${p}`).join('&');
+    const projs = await get(`/projections/nfl/${league.season}/${week}?season_type=regular&${qs}`);
+    const proj = Object.fromEntries(projs.map(x => [x.player_id, x]));
+    const slots = league.roster_positions.filter(s => !NON_STARTING.includes(s));
+    const userById = Object.fromEntries(users.map(u => [u.user_id, u]));
+
+    const teams = rosters.map(r => {
+      const reserve = new Set(r.reserve || []);
+      // all rostered players (bench + taxi included), IR excluded
+      const players = (r.players || []).filter(id => !reserve.has(id)).map(id => {
+        const x = proj[id], pl = x?.player || {};
+        return {
+          name: pl.first_name ? `${pl.first_name} ${pl.last_name}` : id,
+          team: pl.team || '', pos: pl.fantasy_positions || [pl.position],
+          pts: x ? projectedPoints(x.stats, league.scoring_settings) : 0,
+          taxi: (r.taxi || []).includes(id), bench: !(r.starters || []).includes(id),
+        };
+      });
+      const lineup = optimalLineup(slots, players);
+      const u = userById[r.owner_id] || {};
+      return {
+        id: r.roster_id, owner: u.display_name || 'Unowned', teamName: u.metadata?.team_name || u.display_name || `Team ${r.roster_id}`,
+        lineup, total: lineup.reduce((s, l) => s + (l.player?.pts || 0), 0),
+      };
+    }).sort((a, b) => b.total - a.total);
+
+    $('teams').innerHTML = teams.map((t, i) => `
+      <details data-id="${t.id}" ${openTeams.has(t.id) ? 'open' : ''}>
+        <summary><span class="rank">${i + 1}</span><span class="name">${esc(t.teamName)}<small>${esc(t.owner)}</small></span><span class="pts">${t.total.toFixed(2)}</span></summary>
+        <table>${t.lineup.map(l => `<tr><td class="slot">${esc(l.slot.replace('_', ' '))}</td><td>${l.player
+          ? `${esc(l.player.name)} <small>${esc(l.player.pos[0])} ${esc(l.player.team)}${l.player.taxi ? ' · taxi' : l.player.bench ? ' · bench' : ''}</small>`
+          : '<em>empty</em>'}</td><td>${(l.player?.pts || 0).toFixed(2)}</td></tr>`).join('')}</table>
+      </details>`).join('');
+    $('status').textContent = `${league.name} · ${league.season} week ${week} · updated ${new Date().toLocaleTimeString()} · refreshes every 30s`;
+  } catch (e) {
+    $('status').innerHTML = `<span class="err">${esc(e.message)}</span>`;
+  }
+}
+
+$('teams').addEventListener('toggle', e => {
+  const id = +e.target.dataset.id;
+  e.target.open ? openTeams.add(id) : openTeams.delete(id);
+}, true);
+
+function start(id) {
+  leagueId = id.trim();
+  $('league').value = leagueId;
+  history.replaceState(null, '', `?league=${encodeURIComponent(leagueId)}`);
+  openTeams.clear();
+  $('teams').innerHTML = '';
+  $('status').textContent = 'Loading…';
+  clearInterval(timer);
+  load();
+  timer = setInterval(load, 30000);
+}
+
+$('f').addEventListener('submit', e => { e.preventDefault(); start($('league').value); });
+const initial = new URLSearchParams(location.search).get('league');
+if (initial) start(initial);
+</script>
+</body>
+</html>
