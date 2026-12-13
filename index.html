@@ -4,31 +4,21 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sleeper Max Projected PF</title>
-<style>
-  body { font-family: system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; color: #1b1f24; background: #f6f7f9; }
-  h1 { font-size: 1.4rem; }
-  form { display: flex; gap: .5rem; }
-  input { flex: 1; padding: .5rem; font-size: 1rem; }
-  button { padding: .5rem 1rem; font-size: 1rem; }
-  #status { color: #666; font-size: .9rem; margin: .75rem 0; }
-  details { background: #fff; border: 1px solid #dde1e6; border-radius: 8px; margin: .5rem 0; }
-  summary { display: flex; gap: .75rem; align-items: center; padding: .75rem 1rem; cursor: pointer; list-style: none; }
-  summary::-webkit-details-marker { display: none; }
-  .rank { color: #888; width: 1.5rem; }
-  .name { flex: 1; } .name small { color: #888; display: block; }
-  .pts { font-weight: 700; font-variant-numeric: tabular-nums; }
-  table { width: 100%; border-collapse: collapse; font-size: .9rem; }
-  td { padding: .35rem 1rem; border-top: 1px solid #eef0f2; }
-  td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
-  .slot { color: #666; width: 6rem; }
-  .err { color: #b00020; }
-</style>
+<link href="https://cdn.jsdelivr.net/npm/daisyui@5" rel="stylesheet" type="text/css">
+<script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
 </head>
-<body>
-<h1>Sleeper Max Projected Points For</h1>
-<form id="f"><input id="league" placeholder="Sleeper league ID" required inputmode="numeric"><button>Go</button></form>
-<div id="status"></div>
-<div id="teams"></div>
+<body class="min-h-screen bg-base-200">
+<div class="navbar bg-base-100 shadow-sm">
+  <span class="text-lg font-bold px-2">🏈 Sleeper Max Projected PF</span>
+</div>
+<main class="max-w-3xl mx-auto p-4 space-y-4">
+  <form id="f" class="join w-full">
+    <input id="league" class="input join-item w-full" placeholder="Sleeper league ID" required inputmode="numeric">
+    <button class="btn btn-primary join-item">Go</button>
+  </form>
+  <div id="status" class="text-sm text-base-content/60"></div>
+  <div id="teams" class="space-y-2"></div>
+</main>
 
 <script>
 const API = 'https://api.sleeper.app';
@@ -121,15 +111,25 @@ async function load() {
     }).sort((a, b) => b.total - a.total);
 
     $('teams').innerHTML = teams.map((t, i) => `
-      <details data-id="${t.id}" ${openTeams.has(t.id) ? 'open' : ''}>
-        <summary><span class="rank">${i + 1}</span><span class="name">${esc(t.teamName)}<small>${esc(t.owner)}</small></span><span class="pts">${t.total.toFixed(2)}</span></summary>
-        <table>${t.lineup.map(l => `<tr><td class="slot">${esc(l.slot.replace('_', ' '))}</td><td>${l.player
-          ? `${esc(l.player.name)} <small>${esc(l.player.pos[0])} ${esc(l.player.team)}${l.player.taxi ? ' · taxi' : l.player.bench ? ' · bench' : ''}</small>`
-          : '<em>empty</em>'}</td><td>${(l.player?.pts || 0).toFixed(2)}</td></tr>`).join('')}</table>
+      <details data-id="${t.id}" class="collapse collapse-arrow bg-base-100 border border-base-300 shadow-sm" ${openTeams.has(t.id) ? 'open' : ''}>
+        <summary class="collapse-title flex items-center gap-4">
+          <span class="badge ${i === 0 ? 'badge-primary' : 'badge-ghost'} w-8">${i + 1}</span>
+          <span class="flex-1 min-w-0"><span class="font-semibold block truncate">${esc(t.teamName)}</span><span class="text-xs text-base-content/60">${esc(t.owner)}</span></span>
+          <span class="text-xl font-bold tabular-nums">${t.total.toFixed(2)}</span>
+        </summary>
+        <div class="collapse-content px-0">
+          <table class="table table-sm">${t.lineup.map(l => `<tr>
+            <td class="w-24"><span class="badge badge-outline badge-sm">${esc(l.slot.replace('_', ' '))}</span></td>
+            <td>${l.player
+              ? `<span class="font-medium">${esc(l.player.name)}</span> <span class="text-xs text-base-content/60">${esc(l.player.pos[0])} · ${esc(l.player.team)}</span>
+                 ${l.player.taxi ? '<span class="badge badge-warning badge-xs">taxi</span>' : l.player.bench ? '<span class="badge badge-info badge-xs">bench</span>' : ''}`
+              : '<span class="italic text-base-content/40">empty</span>'}</td>
+            <td class="text-right tabular-nums">${(l.player?.pts || 0).toFixed(2)}</td></tr>`).join('')}</table>
+        </div>
       </details>`).join('');
     $('status').textContent = `${league.name} · ${league.season} week ${week} · updated ${new Date().toLocaleTimeString()} · refreshes every 30s`;
   } catch (e) {
-    $('status').innerHTML = `<span class="err">${esc(e.message)}</span>`;
+    $('status').innerHTML = `<div role="alert" class="alert alert-error alert-soft">${esc(e.message)}</div>`;
   }
 }
 
@@ -144,7 +144,7 @@ function start(id) {
   history.replaceState(null, '', `?league=${encodeURIComponent(leagueId)}`);
   openTeams.clear();
   $('teams').innerHTML = '';
-  $('status').textContent = 'Loading…';
+  $('status').innerHTML = '<span class="loading loading-spinner loading-sm"></span> Loading…';
   clearInterval(timer);
   load();
   timer = setInterval(load, 30000);
