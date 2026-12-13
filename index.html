@@ -93,10 +93,13 @@ async function getGames(season, week) {
         ? new Date(e.date).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })
         : st.shortDetail;
       const [a, b] = c.competitors;
+      // share of regulation left (halftime = 0.5; overtime = 0)
+      const remaining = st.state === 'pre' ? 1 : st.state === 'post' ? 0
+        : Math.max(0, (4 - (c.status.period || 1)) * 900 + (c.status.period > 4 ? 0 : c.status.clock || 0)) / 3600;
       const abbr = t => ESPN_TEAM[t.team.abbreviation] || t.team.abbreviation;
       for (const [me, opp] of [[a, b], [b, a]]) {
         games[abbr(me)] = {
-          id: e.id, state: st.state, label, live: st.state === 'in',
+          id: e.id, state: st.state, label, live: st.state === 'in', remaining,
           matchup: `${me.homeAway === 'home' ? 'vs' : '@'} ${abbr(opp)}`,
           score: st.state === 'pre' ? '' : `${me.score}-${opp.score}`,
         };
@@ -165,7 +168,7 @@ const lineupTable = t => `<table class="table table-sm"><thead><tr><th>Slot</th>
                  ${l.player.line ? `<div class="text-xs text-base-content/50">${esc(l.player.line)}</div>` : ''}`
               : '<span class="italic text-base-content/40">empty</span>'}</td>
             <td class="text-right tabular-nums align-top">
-              <span class="font-bold block">${(l.player?.pts || 0).toFixed(2)}${l.player?.final ? ' <span class="badge badge-success badge-xs">final</span>' : ''}</span>
+              <span class="font-bold block">${(l.player?.pts || 0).toFixed(2)}${l.player?.final ? ' <span class="badge badge-success badge-xs">final</span>' : l.player?.live ? ' <span class="badge badge-error badge-xs">live</span>' : ''}</span>
               <span class="text-xs text-base-content/50">${l.player?.actual == null ? '—' : l.player.actual.toFixed(2)}</span>
             </td></tr>`).join('')}</table>`;
 
@@ -283,11 +286,14 @@ async function load() {
         const started = haveGames ? game && game.state !== 'pre' : !!s;
         const actual = started ? (s ? fantasyPoints(s.stats, league.scoring_settings) : 0) : null;
         const final = game?.state === 'post'; // finished: actual score replaces the projection
+        const pregame = x ? fantasyPoints(x.stats, league.scoring_settings) : 0;
+        // live: like Sleeper's live projection, actual so far + the unplayed share of the pregame projection
+        const live = game?.state === 'in';
         return {
           name: pl.first_name ? `${pl.first_name} ${pl.last_name}` : id,
           team: pl.team || '', pos: pl.fantasy_positions || [pl.position], game,
-          pts: final ? actual : x ? fantasyPoints(x.stats, league.scoring_settings) : 0,
-          actual, final, // actual null = game not started yet (shown as "—")
+          pts: final ? actual : live ? Math.round((actual + pregame * game.remaining) * 100) / 100 : pregame,
+          actual, final, live, // actual null = game not started yet (shown as "—")
           line: started && s ? statLine(s.stats) : '',
           taxi: (r.taxi || []).includes(id), bench: !(r.starters || []).includes(id),
         };
