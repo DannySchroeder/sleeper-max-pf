@@ -61,11 +61,12 @@ function hungarian(a) {
 
 // slots: ['QB','RB','FLEX',...]; players: [{name, pos:[...], pts}] -> [{slot, player|null}]
 function optimalLineup(slots, players) {
-  const BIG = 1e9;
+  const BIG = 1e9, EMPTY = 1e6;
   const cost = slots.map(s => {
     const ok = FLEX[s] || [s];
-    // one zero-point "empty" column per slot guarantees a feasible assignment
-    return [...players.map(p => p.pos.some(x => ok.includes(x)) ? -p.pts : BIG), ...slots.map(() => 0)];
+    // one "empty" column per slot keeps the assignment feasible; it costs far more than any player
+    // so every slot that has an eligible player gets filled, even with a negative projection
+    return [...players.map(p => p.pos.some(x => ok.includes(x)) ? -p.pts : BIG), ...slots.map(() => EMPTY)];
   });
   const p = hungarian(cost);
   const lineup = slots.map(slot => ({ slot, player: null }));
